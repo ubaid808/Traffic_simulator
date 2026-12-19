@@ -1,0 +1,341 @@
+diff --git a/Makefile b/Makefile
+index a26f3db..42dbd53 100644
+--- a/Makefile
++++ b/Makefile
+@@ -151,6 +151,7 @@ UPROGS=\
+ 	$U/_forphan\
+ 	$U/_dorphan\
+ 	$U/_sync\
++	$U/_prio_test\
+ 
+ fs.img: mkfs/mkfs README $(UPROGS)
+ 	mkfs/mkfs fs.img README $(UPROGS)
+diff --git a/kernel/defs.h b/kernel/defs.h
+index 0ae6896..ad9fb96 100644
+--- a/kernel/defs.h
++++ b/kernel/defs.h
+@@ -98,6 +98,7 @@ void            sleep_prepare(void*);
+ void            sleep(void);
+ void            userinit(void);
+ int             kwait(uint64);
++int ksetpriority(int, int);
+ void            wakeup(void*);
+ void            yield(void);
+ int             either_copyout(int user_dst, uint64 dst, void *src, uint64 len);
+diff --git a/kernel/param.h b/kernel/param.h
+index 1d69801..1b662c3 100644
+--- a/kernel/param.h
++++ b/kernel/param.h
+@@ -1,3 +1,5 @@
++#define PRIO_DEFAULT 5 // priority of a new process, 0 (low) to 9 (high)
++#define PRIO_MAX 9
+ #define NPROC       64                // maximum number of processes
+ #define NCPU        8                 // maximum number of CPUs
+ #define NOFILE      16                // open files per process
+diff --git a/kernel/proc.c b/kernel/proc.c
+index 31f23a3..00f6a83 100644
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -124,6 +124,7 @@ allocproc(void)
+ found:
+   p->pid = allocpid();
+   p->state = USED;
++  p->priority = PRIO_DEFAULT;
+ 
+   // Allocate a trapframe page.
+   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
+@@ -418,6 +419,27 @@ kwait(uint64 addr)
+   }
+ }
+ 
++// Set the priority of process pid to level (0-9).
++// Return 0, or -1 if the level is wrong or there is no such process.
++int
++ksetpriority(int pid, int level)
++{
++  struct proc *p;
++
++  if (pid <= 0 || level < 0 || level > PRIO_MAX)
++    return -1;
++  for (p = proc; p < &proc[NPROC]; p++) {
++    acquire(&p->lock);
++    if (p->pid == pid && p->state != UNUSED && p->state != ZOMBIE) {
++      p->priority = level;
++      release(&p->lock);
++      return 0;
++    }
++    release(&p->lock);
++  }
++  return -1;
++}
++
+ // Per-CPU process scheduler.
+ // Each CPU calls scheduler() after setting itself up.
+ // Scheduler never returns.  It loops, doing:
+@@ -430,6 +452,7 @@ scheduler(void)
+ {
+   struct proc *p;
+   struct cpu *c = mycpu();
++  int last = NPROC - 1; // slot this CPU ran last, for round-robin
+ 
+   c->proc = 0;
+   for (;;) {
+@@ -441,10 +464,24 @@ scheduler(void)
+     intr_on();
+     intr_off();
+ 
++    // Find the highest priority among the runnable processes.
+     int found = 0;
++    int best = -1;
+     for (p = proc; p < &proc[NPROC]; p++) {
+       acquire(&p->lock);
+-      if (p->state == RUNNABLE) {
++      if (p->state == RUNNABLE && p->priority > best)
++        best = p->priority;
++      release(&p->lock);
++    }
++
++    // Run one process of that priority. The search starts behind the slot
++    // that ran last, so equal priorities take turns. Another CPU may have
++    // taken the process meanwhile; then the outer loop simply tries again.
++    for (int i = 1; best >= 0 && !found && i <= NPROC; i++) {
++      p = &proc[(last + i) % NPROC];
++      acquire(&p->lock);
++      if (p->state == RUNNABLE && p->priority >= best) {
++        last = p - proc;
+         // Switch to chosen process.  It is the process's job
+         // to release its lock and then reacquire it
+         // before jumping back to us.
+@@ -462,7 +499,7 @@ scheduler(void)
+       }
+       release(&p->lock);
+     }
+-    if (found == 0) {
++    if (best < 0) {
+       // nothing to run; stop running on this core until an interrupt.
+       asm volatile("wfi");
+     }
+diff --git a/kernel/proc.h b/kernel/proc.h
+index 5603697..2f4f0f0 100644
+--- a/kernel/proc.h
++++ b/kernel/proc.h
+@@ -88,6 +88,7 @@ struct proc {
+   int killed;           // If non-zero, have been killed
+   int xstate;           // Exit status to be returned to parent's wait
+   int pid;              // Process ID
++  int priority;         // 0-9, the scheduler prefers the higher one
+ 
+   // wait_lock must be held when using this:
+   struct proc *parent; // Parent process
+diff --git a/kernel/syscall.c b/kernel/syscall.c
+index 1800f20..6afbde8 100644
+--- a/kernel/syscall.c
++++ b/kernel/syscall.c
+@@ -103,6 +103,7 @@ extern uint64 sys_link(void);
+ extern uint64 sys_mkdir(void);
+ extern uint64 sys_close(void);
+ extern uint64 sys_sync(void);
++extern uint64 sys_setpriority(void);
+ 
+ // An array mapping syscall numbers from syscall.h
+ // to the function that handles the system call.
+@@ -130,6 +131,7 @@ static uint64 (*syscalls[])(void) = {
+   [SYS_mkdir]   = sys_mkdir,
+   [SYS_close]   = sys_close,
+   [SYS_sync]    = sys_sync,
++  [SYS_setpriority] = sys_setpriority,
+   // clang-format on
+ };
+ 
+diff --git a/kernel/syscall.h b/kernel/syscall.h
+index 5a4a39f..6452472 100644
+--- a/kernel/syscall.h
++++ b/kernel/syscall.h
+@@ -21,3 +21,4 @@
+ #define SYS_mkdir  20
+ #define SYS_close  21
+ #define SYS_sync   22
++#define SYS_setpriority 23
+diff --git a/kernel/sysproc.c b/kernel/sysproc.c
+index cd25557..166dbc1 100644
+--- a/kernel/sysproc.c
++++ b/kernel/sysproc.c
+@@ -110,3 +110,14 @@ sys_uptime(void)
+   release(&tickslock);
+   return xticks;
+ }
++
++// setpriority(pid, level): change the scheduling priority of a process.
++uint64
++sys_setpriority(void)
++{
++  int pid, level;
++
++  argint(0, &pid);
++  argint(1, &level);
++  return ksetpriority(pid, level);
++}
+diff --git a/user/prio_test.c b/user/prio_test.c
+new file mode 100644
+index 0000000..97fa729
+--- /dev/null
++++ b/user/prio_test.c
+@@ -0,0 +1,137 @@
++// prio_test.c - test of setpriority(pid, level), Member 1 (Ubaid Ullah)
++//
++// 1. wrong arguments must be refused
++// 2. children with a high priority finish before children with a low one
++// 3. children with the same priority share the CPU (round-robin)
++#include "kernel/types.h"
++#include "user/user.h"
++
++#define GROUP 3                 // children per level; as many as CPUs in QEMU
++#define HIGH 8
++#define LOW 2
++
++static int failed;
++static int done[2];             // pipe: every child writes its number when it finishes
++
++static void
++check(int ok, const char *what)
++{
++  printf("  %s: %s\n", ok ? "ok" : "FAILED", what);
++  if(!ok)
++    failed = 1;
++}
++
++// CPU-bound work, the same amount for every child
++static void
++work(int rounds)
++{
++  volatile uint x = 1;
++  for(int r = 0; r < rounds; r++)
++    for(int i = 0; i < 1000000; i++)
++      x = x * 1103515245 + 12345;
++}
++
++// How many rounds take about `ticks` clock ticks on this computer?
++static int
++calibrate(int ticks)
++{
++  int rounds = 0, start = uptime();
++  while(uptime() == start)
++    ;
++  start = uptime();
++  while(uptime() - start < 5){
++    work(1);
++    rounds++;
++  }
++  return rounds * ticks / 5 + 1;
++}
++
++// Starts a child that waits at the gate (a pipe) and then works.
++static int
++start(int gate[2], int number, int rounds)
++{
++  int pid = fork();
++  if(pid < 0){
++    printf("fork failed\n");
++    exit(1);
++  }
++  if(pid == 0){
++    char c;
++    close(gate[1]);
++    if(read(gate[0], &c, 1) != 1)
++      exit(1);
++    work(rounds);
++    c = number;
++    write(done[1], &c, 1);
++    exit(0);
++  }
++  return pid;
++}
++
++static void
++openGate(int gate[2], int n)
++{
++  close(gate[0]);
++  for(int i = 0; i < n; i++)
++    write(gate[1], "x", 1);
++  close(gate[1]);
++}
++
++int
++main(void)
++{
++  int gate[2], first = 0, order = 1;
++  char c;
++
++  printf("prio_test: wrong arguments\n");
++  check(setpriority(-1, 5) == -1, "pid -1 is refused");
++  check(setpriority(30000, 5) == -1, "unknown pid is refused");
++  check(setpriority(getpid(), 10) == -1, "level 10 is refused");
++  check(setpriority(getpid(), -1) == -1, "level -1 is refused");
++  check(setpriority(getpid(), 9) == 0, "level 9 is accepted");
++
++  // wait() returns children in the order of the process table, not in the order
++  // in which they finished. The pipe keeps the true order.
++  pipe(done);
++  int rounds = calibrate(20);
++
++  printf("prio_test: %d children at level %d, %d at level %d\n", GROUP, LOW, GROUP, HIGH);
++  pipe(gate);
++  for(int i = 0; i < 2 * GROUP; i++){         // the low ones are created first
++    int pid = start(gate, i, rounds);
++    if(setpriority(pid, i < GROUP ? LOW : HIGH) < 0)
++      check(0, "setpriority on a child");
++  }
++  openGate(gate, 2 * GROUP);
++  for(int n = 0; n < 2 * GROUP; n++){
++    read(done[0], &c, 1);
++    int high = c >= GROUP;
++    printf("  finished %d: child %d, %s priority\n", n + 1, c + 1, high ? "high" : "low");
++    if(high != (n < GROUP))
++      order = 0;
++  }
++  for(int n = 0; n < 2 * GROUP; n++)
++    wait(0);
++  check(order, "all high-priority children finished first");
++
++  printf("prio_test: %d children at the same level\n", GROUP);
++  pipe(gate);
++  for(int i = 0; i < GROUP; i++)
++    start(gate, i, 2 * rounds);
++  int begin = uptime();
++  openGate(gate, GROUP);
++  for(int n = 0; n < GROUP; n++){
++    read(done[0], &c, 1);
++    if(n == 0)
++      first = uptime() - begin;
++  }
++  int last = uptime() - begin;
++  for(int n = 0; n < GROUP; n++)
++    wait(0);
++  printf("  first finished after %d ticks, last after %d ticks\n", first, last);
++  // Without sharing, the first of three would finish after a third of the time.
++  check(first * 10 >= last * 6, "equal priorities share the CPU");
++
++  printf("prio_test: %s\n", failed ? "FAIL" : "PASS");
++  exit(failed);
++}
+diff --git a/user/user.h b/user/user.h
+index 29aad59..10e0c82 100644
+--- a/user/user.h
++++ b/user/user.h
+@@ -25,6 +25,7 @@ char *sys_sbrk(int, int);
+ int pause(int);
+ int uptime(void);
+ int sync(void);
++int setpriority(int, int);
+ 
+ // ulib.c
+ int stat(const char *, struct stat *);
+diff --git a/user/usys.pl b/user/usys.pl
+index 4d054e8..c3e6bf9 100755
+--- a/user/usys.pl
++++ b/user/usys.pl
+@@ -43,3 +43,4 @@ entry("sbrk");
+ entry("pause");
+ entry("uptime");
+ entry("sync");
++entry("setpriority");
