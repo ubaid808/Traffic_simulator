@@ -1,0 +1,247 @@
+diff --git a/Makefile b/Makefile
+index a26f3db..bebc2dc 100644
+--- a/Makefile
++++ b/Makefile
+@@ -151,6 +151,7 @@ UPROGS=\
+ 	$U/_forphan\
+ 	$U/_dorphan\
+ 	$U/_sync\
++	$U/_runtime_test\
+ 
+ fs.img: mkfs/mkfs README $(UPROGS)
+ 	mkfs/mkfs fs.img README $(UPROGS)
+diff --git a/kernel/defs.h b/kernel/defs.h
+index 0ae6896..1909ca4 100644
+--- a/kernel/defs.h
++++ b/kernel/defs.h
+@@ -98,6 +98,8 @@ void            sleep_prepare(void*);
+ void            sleep(void);
+ void            userinit(void);
+ int             kwait(uint64);
++int kgetruntime(int);
++void countrun(void);
+ void            wakeup(void*);
+ void            yield(void);
+ int             either_copyout(int user_dst, uint64 dst, void *src, uint64 len);
+diff --git a/kernel/proc.c b/kernel/proc.c
+index 31f23a3..fe37fce 100644
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -124,6 +124,7 @@ allocproc(void)
+ found:
+   p->pid = allocpid();
+   p->state = USED;
++  p->runticks = 0;
+ 
+   // Allocate a trapframe page.
+   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
+@@ -364,6 +365,37 @@ kexit(int status)
+   panic("zombie exit");
+ }
+ 
++// Called for every timer interrupt that hits a running process.
++void
++countrun(void)
++{
++  struct proc *p = myproc();
++
++  acquire(&p->lock);
++  p->runticks++;
++  release(&p->lock);
++}
++
++// Return the clock ticks used by process pid, or -1 if it does not exist.
++int
++kgetruntime(int pid)
++{
++  struct proc *p;
++
++  if (pid <= 0)
++    return -1;
++  for (p = proc; p < &proc[NPROC]; p++) {
++    acquire(&p->lock);
++    if (p->pid == pid && p->state != UNUSED) {
++      int n = p->runticks;
++      release(&p->lock);
++      return n;
++    }
++    release(&p->lock);
++  }
++  return -1;
++}
++
+ // Wait for a child process to exit and return its pid.
+ // Return -1 if this process has no children.
+ int
+diff --git a/kernel/proc.h b/kernel/proc.h
+index 5603697..f93dd81 100644
+--- a/kernel/proc.h
++++ b/kernel/proc.h
+@@ -88,6 +88,7 @@ struct proc {
+   int killed;           // If non-zero, have been killed
+   int xstate;           // Exit status to be returned to parent's wait
+   int pid;              // Process ID
++  int runticks;         // Timer interrupts that arrived while running
+ 
+   // wait_lock must be held when using this:
+   struct proc *parent; // Parent process
+diff --git a/kernel/syscall.c b/kernel/syscall.c
+index 1800f20..5f37b0a 100644
+--- a/kernel/syscall.c
++++ b/kernel/syscall.c
+@@ -103,6 +103,7 @@ extern uint64 sys_link(void);
+ extern uint64 sys_mkdir(void);
+ extern uint64 sys_close(void);
+ extern uint64 sys_sync(void);
++extern uint64 sys_getruntime(void);
+ 
+ // An array mapping syscall numbers from syscall.h
+ // to the function that handles the system call.
+@@ -130,6 +131,7 @@ static uint64 (*syscalls[])(void) = {
+   [SYS_mkdir]   = sys_mkdir,
+   [SYS_close]   = sys_close,
+   [SYS_sync]    = sys_sync,
++  [SYS_getruntime] = sys_getruntime,
+   // clang-format on
+ };
+ 
+diff --git a/kernel/syscall.h b/kernel/syscall.h
+index 5a4a39f..268ae1f 100644
+--- a/kernel/syscall.h
++++ b/kernel/syscall.h
+@@ -21,3 +21,4 @@
+ #define SYS_mkdir  20
+ #define SYS_close  21
+ #define SYS_sync   22
++#define SYS_getruntime 24
+diff --git a/kernel/sysproc.c b/kernel/sysproc.c
+index cd25557..c0132b0 100644
+--- a/kernel/sysproc.c
++++ b/kernel/sysproc.c
+@@ -110,3 +110,13 @@ sys_uptime(void)
+   release(&tickslock);
+   return xticks;
+ }
++
++// getruntime(pid): clock ticks a process has spent on a CPU.
++uint64
++sys_getruntime(void)
++{
++  int pid;
++
++  argint(0, &pid);
++  return kgetruntime(pid);
++}
+diff --git a/kernel/trap.c b/kernel/trap.c
+index 00e99bc..69afd2f 100644
+--- a/kernel/trap.c
++++ b/kernel/trap.c
+@@ -82,8 +82,10 @@ usertrap(void)
+     kexit(-1);
+ 
+   // give up the CPU if this is a timer interrupt.
+-  if (which_dev == 2)
++  if (which_dev == 2) {
++    countrun();
+     yield();
++  }
+ 
+   prepare_return();
+ 
+@@ -154,8 +156,10 @@ kerneltrap()
+   }
+ 
+   // give up the CPU if this is a timer interrupt.
+-  if (which_dev == 2 && myproc() != 0)
++  if (which_dev == 2 && myproc() != 0) {
++    countrun();
+     yield();
++  }
+ 
+   // the yield() may have caused some traps to occur,
+   // so restore trap registers for use by kernelvec.S's sepc instruction.
+diff --git a/user/runtime_test.c b/user/runtime_test.c
+new file mode 100644
+index 0000000..e7a14d3
+--- /dev/null
++++ b/user/runtime_test.c
+@@ -0,0 +1,58 @@
++// runtime_test.c - test of getruntime(pid), Member 2 (Bilal Fahad)
++//
++// A busy child and a sleeping child live for the same time. The busy one must
++// have used clearly more clock ticks of the CPU.
++#include "kernel/types.h"
++#include "user/user.h"
++
++static int failed;
++
++static void
++check(int ok, const char *what)
++{
++  printf("  %s: %s\n", ok ? "ok" : "FAILED", what);
++  if(!ok)
++    failed = 1;
++}
++
++int
++main(void)
++{
++  printf("runtime_test: wrong arguments\n");
++  check(getruntime(-1) == -1, "pid -1 gives -1");
++  check(getruntime(30000) == -1, "unknown pid gives -1");
++  check(getruntime(0) == -1, "pid 0 gives -1");
++
++  int busy = fork();
++  if(busy == 0){
++    volatile int x = 0;
++    for(;;)
++      x++;
++  }
++  int idle = fork();
++  if(idle == 0){
++    for(;;)
++      pause(1000);
++  }
++  if(busy < 0 || idle < 0){
++    printf("fork failed\n");
++    exit(1);
++  }
++  pause(30);
++  int b = getruntime(busy), i = getruntime(idle);
++  printf("runtime_test: after 30 ticks\n");
++  printf("  busy child %d: %d ticks\n", busy, b);
++  printf("  idle child %d: %d ticks\n", idle, i);
++  check(b >= 10, "the busy child used the CPU");
++  check(i >= 0 && i <= 3, "the idle child used almost nothing");
++  check(b > i, "busy > idle");
++
++  kill(busy);
++  kill(idle);
++  wait(0);
++  wait(0);
++  check(getruntime(busy) == -1, "a reaped child gives -1");
++
++  printf("runtime_test: %s\n", failed ? "FAIL" : "PASS");
++  exit(failed);
++}
+diff --git a/user/user.h b/user/user.h
+index 29aad59..4055104 100644
+--- a/user/user.h
++++ b/user/user.h
+@@ -25,6 +25,7 @@ char *sys_sbrk(int, int);
+ int pause(int);
+ int uptime(void);
+ int sync(void);
++int getruntime(int);
+ 
+ // ulib.c
+ int stat(const char *, struct stat *);
+diff --git a/user/usys.pl b/user/usys.pl
+index 4d054e8..b41e152 100755
+--- a/user/usys.pl
++++ b/user/usys.pl
+@@ -43,3 +43,4 @@ entry("sbrk");
+ entry("pause");
+ entry("uptime");
+ entry("sync");
++entry("getruntime");

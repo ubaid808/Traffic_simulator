@@ -1,0 +1,24 @@
+xv6-riscv commit fa2ddcb7ca87a77af579380a6eafd5aff163b44f
+patch member2.patch
+PATCH: OK
+BUILD: OK
+
+xv6 kernel is booting
+
+hart 2 starting
+hart 1 starting
+init: starting sh
+$ runtime_test
+runtime_test: wrong arguments
+  ok: pid -1 gives -1
+  ok: unknown pid gives -1
+  ok: pid 0 gives -1
+runtime_test: after 30 ticks
+  busy child 4: 30 ticks
+  idle child 5: 0 ticks
+  ok: the busy child used the CPU
+  ok: the idle child used almost nothing
+  ok: busy > idle
+  ok: a reaped child gives -1
+runtime_test: PASS
+$ 
