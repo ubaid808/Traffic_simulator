@@ -1,0 +1,21 @@
+xv6-riscv commit fa2ddcb7ca87a77af579380a6eafd5aff163b44f
+patch member3.patch
+PATCH: OK
+BUILD: OK
+
+xv6 kernel is booting
+
+hart 1 starting
+hart 2 starting
+init: starting sh
+$ reap_test
+reap_test: start
+  ok: a new process has reaped nobody
+  ok: fork alone does not count
+  ok: the counter grows by one for every wait()
+  10 children created, 10 reaped
+  ok: the counter equals the number of children
+  ok: a failing wait() does not count
+  ok: a child does not inherit the counter
+reap_test: PASS
+$ 
